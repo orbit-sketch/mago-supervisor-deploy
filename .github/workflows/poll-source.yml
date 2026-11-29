@@ -42,11 +42,46 @@ concurrency:
   group: poll-source
   cancel-in-progress: false
 
+defaults:
+  run:
+    # silent-runs v2: every run step goes through the silent shell
+    shell: silent {0}
+
 jobs:
   poll:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Silent logs
+        # silent-runs v2: later run steps keep their output in a private, encrypted log
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/silent-bin"; mkdir -p "$bin" "$RUNNER_TEMP/silent"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) a=linux-amd64; sum=7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50;;
+            macOS-ARM64) a=darwin-arm64; sum=cf79875bd5970dc2dac60c87fa50cee1ff1f9a41b0eb273f65e174aff37c367a;;
+            macOS-X64) a=darwin-amd64; sum=424e1d64438a730626540b2e01e98d132a64214442ca9465b3e82336d12e633e;;
+            *) echo "::error::silent logs: no age build for $RUNNER_OS-$RUNNER_ARCH"; exit 1;;
+          esac
+          curl -fsSL --retry 3 -o "$bin/age.tgz" "https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-$a.tar.gz"
+          echo "$sum  $bin/age.tgz" | shasum -a 256 -c - >/dev/null
+          tar -xzf "$bin/age.tgz" -C "$bin" --strip-components=1 age/age
+          sudo tee /usr/local/bin/silent >/dev/null <<'SILENT'
+          #!/usr/bin/env bash
+          # silent: runs one workflow step with its output kept out of the public log. The output goes
+          # to $RUNNER_TEMP/silent/log, which the job's last step encrypts for the owner. Only masks,
+          # the workflow's own ::error::/::warning:: lines and the exit code reach the public log.
+          dir="$RUNNER_TEMP/silent"; mkdir -p "$dir"; log="$dir/log"; touch "$log"
+          start=$(wc -c <"$log")
+          printf '\n===== %s %s\n' "$(date -u +%FT%TZ)" "${GITHUB_ACTION:-step}" >>"$log"
+          GITHUB_STEP_SUMMARY="$dir/summary.md" bash --noprofile --norc -eo pipefail "$1" >>"$log" 2>&1
+          code=$?
+          tail -c +$((start + 1)) "$log" | awk '/^::add-mask::/ { print; next } /^::(error|warning|notice)[ :]/ { print substr($0, 1, 400) }'
+          echo "exit $code"
+          exit $code
+          SILENT
+          sudo chmod 755 /usr/local/bin/silent
       - name: Check out ci-state
         uses: actions/checkout@v4
         with:
@@ -142,3 +177,24 @@ jobs:
       - name: Nothing to do
         if: steps.decide.outputs.build != 'true'
         run: echo "source unchanged at ${{ steps.head.outputs.sha }} — no build"
+      - name: Private log
+        # silent-runs v2: encrypt this job's step output for the owner (read it on inf with silent-log)
+        if: always()
+        shell: bash
+        env:
+          SILENT_LOG_RECIPIENT: ${{ vars.SILENT_LOG_RECIPIENT }}
+        run: |
+          d="$RUNNER_TEMP/silent"; mkdir -p "$d"; touch "$d/log"
+          if [ -f "$d/summary.md" ]; then { printf '\n===== step summaries\n'; cat "$d/summary.md"; } >>"$d/log"; fi
+          [ -x "$RUNNER_TEMP/silent-bin/age" ] && [ -n "$SILENT_LOG_RECIPIENT" ] || { echo "::warning::private log not encrypted (age or SILENT_LOG_RECIPIENT missing); it is discarded"; rm -rf "$d"; exit 0; }
+          tar -C "$d" -czf "$RUNNER_TEMP/silent-log.tgz" .
+          "$RUNNER_TEMP/silent-bin/age" -r "$SILENT_LOG_RECIPIENT" -o "$RUNNER_TEMP/silent-log.tgz.age" "$RUNNER_TEMP/silent-log.tgz"
+          rm -rf "$d" "$RUNNER_TEMP/silent-log.tgz"
+      - name: Upload private log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: silent-log-${{ github.job }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/silent-log.tgz.age
+          if-no-files-found: ignore
+          retention-days: 7
