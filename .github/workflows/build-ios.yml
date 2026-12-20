@@ -178,6 +178,12 @@ jobs:
           # "1", so "0" forces the ordinary from-source build for every module.
           # Harmless on SDK 54 apps, which never read it.
           EXPO_USE_PRECOMPILED_MODULES: "0"
+          # fastlane gives `xcodebuild -showBuildSettings` a 3 s base timeout and
+          # 4 retries. On the macOS 26 Intel pool that call can take longer than
+          # that on a fresh workspace, and the build fails with "timed out after 4
+          # retries with a base timeout of 3" before archiving starts.
+          FASTLANE_XCODEBUILD_SETTINGS_TIMEOUT: "120"
+          FASTLANE_XCODEBUILD_SETTINGS_RETRIES: "6"
         run: |
           set -euo pipefail
           npx eas-cli@latest build \
