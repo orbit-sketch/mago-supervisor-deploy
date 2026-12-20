@@ -66,7 +66,8 @@ jobs:
     # Package.swift declaring swift-tools-version 6.2 — its SwiftPM cannot parse
     # that, and the failure surfaces only as the opaque "Could not resolve
     # package dependencies" during the ExpoModulesJSI archive script.
-    runs-on: macos-26
+    # Keep TestFlight off the congested ARM pool with the same Xcode generation.
+    runs-on: ${{ inputs.profile == 'preprod' && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - name: Check out the build harness (this repo)
