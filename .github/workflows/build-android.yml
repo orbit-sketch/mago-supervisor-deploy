@@ -196,6 +196,14 @@ jobs:
           EXPO_PUBLIC_RELEASE_STAMP: ${{ env.EXPO_PUBLIC_RELEASE_STAMP }}
           APP_RELEASE_SOURCE_REVISION: ${{ env.APP_RELEASE_SOURCE_REVISION }}
           EAS_BUILD_MESSAGE: ${{ env.EAS_BUILD_MESSAGE }}
+          # The prebuild template caps the Gradle daemon at -Xmx2048m and
+          # MaxMetaspaceSize=512m. With expo-updates in the native build, the
+          # release lint tasks exhaust that Metaspace and the daemon sits in
+          # full GCs until the job times out. A -D on the client replaces the
+          # generated jvmargs (dropping the Metaspace cap) without touching the
+          # app source, so the app's update fingerprint is unchanged. Keep the
+          # value free of spaces: gradlew splits GRADLE_OPTS on whitespace.
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m"
         run: |
           set -euo pipefail
           npx eas-cli@latest build \
