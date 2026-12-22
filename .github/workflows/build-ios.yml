@@ -147,12 +147,17 @@ jobs:
           done
 
       - name: Check that the build reached private storage
+        timeout-minutes: 10
         if: steps.choose.outputs.handled == 'true'
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_BUILDS || secrets.RCLONE_CONFIG_ONEDRIVE }}
         run: |
           set -euo pipefail
-          sudo apt-get install -y -qq rclone >/dev/null
+          # Pinned and with time limits: an apt-get here once hung for minutes after the app was already stored.
+          curl -fsSL --retry 3 --max-time 120 -o "$RUNNER_TEMP/rclone.zip" https://downloads.rclone.org/v1.75.2/rclone-v1.75.2-linux-amd64.zip
+          echo "349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702  $RUNNER_TEMP/rclone.zip" | sha256sum -c - >/dev/null
+          unzip -q -j -o "$RUNNER_TEMP/rclone.zip" '*/rclone' -d "$RUNNER_TEMP/bin"
+          rclone() { timeout 120 "$RUNNER_TEMP/bin/rclone" --contimeout 20s --timeout 60s "$@"; }
           conf="$RUNNER_TEMP/rclone.conf"; (umask 077; printf '%s' "$RCLONE_CONF" > "$conf")
           app="${GITHUB_REPOSITORY##*/}"; app="${app%-deploy}"
           for n in 1 2 3 4 5 6; do
