@@ -1,0 +1,29 @@
+name: Keep build cache
+# GitHub deletes a cache that nobody has used for 7 days. Looking it up counts as
+# use. Nothing is downloaded, built or stored. koha-dev starts this on each branch
+# that builds Android (dl-keep-caches.timer).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/compiled.age
+          key: compiled-code-${{ runner.os }}-keep
+          restore-keys: compiled-code-${{ runner.os }}-
+          lookup-only: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-downloads-${{ runner.os }}-keep
+          restore-keys: gradle-downloads-${{ runner.os }}-
+          lookup-only: true

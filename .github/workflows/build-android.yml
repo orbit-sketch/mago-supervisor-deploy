@@ -45,12 +45,16 @@ on:
         # races whenever two builds start together.
         description: "Correlation id (set by tools/buildkit; leave blank when dispatching by hand)"
         default: ""
+      fill_cache:
+        description: "Only fill the build cache: nothing is stored and no version number is used"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-${{ github.ref }}
+  group: android-${{ github.ref }}${{ inputs.fill_cache && '-fill' || '' }}
   cancel-in-progress: false
 
 env:
@@ -222,6 +226,7 @@ jobs:
         env:
           PROFILE: ${{ inputs.profile }}
           FORMAT: ${{ inputs.format }}
+          FILL_CACHE: ${{ inputs.fill_cache }}
         run: |
           set -euo pipefail
           # credentialsSource=local keeps signing entirely offline. It has to be
@@ -233,6 +238,7 @@ jobs:
           jq --arg p "$PROFILE" --arg f "$FORMAT" '
             .build[$p].credentialsSource = "local"
             | .build[$p].android = ((.build[$p].android // {}) + {buildType: (if $f == "apk" then "apk" else "app-bundle" end), credentialsSource: "local"})
+            | if env.FILL_CACHE == "true" then .build[$p].autoIncrement = false | .build[$p].android.autoIncrement = false else . end
           ' eas.json > eas.json.tmp && mv eas.json.tmp eas.json
 
       - name: Build with EAS (local — consumes no EAS build credits)
@@ -305,6 +311,7 @@ jobs:
           key: compiled-code-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify the artifact carries the expected signing key
+        if: ${{ !inputs.fill_cache }}
         # EAS mints a brand-new keystore, without failing, when it is asked for
         # remote credentials for a package that has none. That is how an AAB was
         # produced for a renamed package signed with a certificate Play had never
@@ -399,7 +406,7 @@ jobs:
           echo "signing certificate matches the key Play knows"
 
       - name: Upload to private artifact storage
-        if: inputs.storage != 'ssh'
+        if: ${{ !inputs.fill_cache && inputs.storage != 'ssh' }}
         # The artifact goes to private cloud storage instead of GitHub Actions
         # artifacts, which on a PUBLIC repo are downloadable by anyone. Nothing
         # is published from this repo, so the binary needs no passphrase.
@@ -448,7 +455,7 @@ jobs:
           echo "uploaded ${name}"
 
       - name: Upload signed artifact to app-storage over SSH
-        if: inputs.storage == 'ssh'
+        if: ${{ !inputs.fill_cache && inputs.storage == 'ssh' }}
         env:
           APP_STORAGE_SSH_KEY: ${{ secrets.APP_STORAGE_SSH_KEY }}
           APP_STORAGE_KNOWN_HOSTS: ${{ secrets.APP_STORAGE_KNOWN_HOSTS }}
