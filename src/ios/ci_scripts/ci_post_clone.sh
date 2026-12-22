@@ -58,6 +58,6 @@ rm -f /tmp/build.env
 
 ruby "$repo/automatic-signing.rb" "$TEAM_ID"
 (cd ios && { pod install || { sleep 20; pod install --repo-update; }; })
-ruby "$repo/pods-minimum-ios.rb"
+ruby "$repo/xcode27-pods.rb"
 [ -d "ios/$SCHEME.xcworkspace" ] || { say "expected ios/$SCHEME.xcworkspace, found: $(ls ios)"; exit 1; }
 say "project ready"
