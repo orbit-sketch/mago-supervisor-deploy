@@ -138,6 +138,18 @@ jobs:
           # fails the step with "Failed to find package 'tools'".
           packages: platform-tools
 
+      - name: Keep Gradle's downloads between builds
+        # Public libraries and the Gradle distribution only. This repo is public
+        # and its caches can be read by pull requests, so never add build output,
+        # the Gradle build cache or caches/*/transforms here: they hold app code.
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-downloads-${{ runner.os }}-${{ hashFiles(format('{0}/package-lock.json', env.SRC)) }}
+          restore-keys: gradle-downloads-${{ runner.os }}-
+
       - name: Install dependencies
         working-directory: ${{ env.SRC }}
         run: npm ci --no-audit --no-fund
@@ -190,6 +202,11 @@ jobs:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
           # The source is a detached checkout; stop EAS resolving a VCS root.
           EAS_NO_VCS: "1"
+          # Native code for real phones only. The default also compiles x86 and
+          # x86_64, which are for emulators. Set here and not in the app config:
+          # that would change the app's update fingerprint. armeabi-v7a stays,
+          # older 32-bit phones need it.
+          ORG_GRADLE_PROJECT_reactNativeArchitectures: arm64-v8a,armeabi-v7a
           PROFILE: ${{ inputs.profile }}
           FORMAT: ${{ inputs.format }}
           APP_RELEASE_STAMP: ${{ env.APP_RELEASE_STAMP }}
