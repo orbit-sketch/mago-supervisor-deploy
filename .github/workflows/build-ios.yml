@@ -60,6 +60,8 @@ jobs:
   # Builds on Apple's Xcode Cloud (Xcode 27) when the repository variable IOS_BUILDER is "xcode-cloud". This job
   # only hands the job over and waits: it commits job.env to the xcode-cloud branch, which starts the workflow in
   # App Store Connect. Xcode Cloud builds, signs and puts the app in the build storage under this run's number.
+  # The job ends there. Apple's processing of the build comes after it and can take over an hour; the release
+  # runner follows that part (store_delivery.py), so it never holds up a build.
   # A commit without the iOS 27 start-up fix would close as soon as it is opened, so it goes to the job below.
   xcode-cloud:
     runs-on: ubuntu-latest
@@ -115,9 +117,18 @@ jobs:
         env:
           PROFILE: ${{ inputs.profile || 'release' }}
           GH_TOKEN: ${{ github.token }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_BUILDS || secrets.RCLONE_CONFIG_ONEDRIVE }}
+          # "true" for an app that must be ready in TestFlight when this job ends (no release runner follows it).
+          WAIT_FOR_APPLE: ${{ vars.IOS_WAIT_FOR_APPLE }}
         run: |
           set -euo pipefail
           [[ "$PROFILE" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::bad profile name"; exit 1; }
+          # Pinned and with time limits: an apt-get here once hung for minutes after the app was already stored.
+          curl -fsSL --retry 3 --max-time 120 -o "$RUNNER_TEMP/rclone.zip" https://downloads.rclone.org/v1.75.2/rclone-v1.75.2-linux-amd64.zip
+          echo "349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702  $RUNNER_TEMP/rclone.zip" | sha256sum -c - >/dev/null
+          unzip -q -j -o "$RUNNER_TEMP/rclone.zip" '*/rclone' -d "$RUNNER_TEMP/bin"
+          conf="$RUNNER_TEMP/rclone.conf"; trap 'rm -f "$conf"' EXIT; (umask 077; printf '%s' "$RCLONE_CONF" > "$conf")
+          rclone() { timeout 60 "$RUNNER_TEMP/bin/rclone" --config "$conf" --contimeout 20s --timeout 40s "$@"; }
           revision="$(git -C "$SRC" rev-parse HEAD)"; rm -rf "$SRC"
           stamp="$(TZ=Asia/Kolkata date '+%Y%m%d-%H%M-IST')"
           app="${GITHUB_REPOSITORY##*/}"; app="${app%-deploy}"
@@ -134,40 +145,25 @@ jobs:
           echo "job $commit handed to Xcode Cloud"
 
           api="repos/$GITHUB_REPOSITORY/commits/$commit"
-          started=$SECONDS; last=""
+          # Apple's script stores the checksum last, so the app is complete once the checksum is there.
+          stored() { sha="$(rclone cat "builds:$app/ios/$name.sha256" 2>/dev/null | cut -d' ' -f1 || true)"; [ -n "$sha" ]; }
+          started=$SECONDS; last=""; sha=""
           while :; do
-            sleep 30
+            sleep 15
             state="$(gh api "$api/check-runs" --jq '[.check_runs[]|select(.app.slug=="xcode-cloud")]|if length==0 then "none" elif any(.status!="completed") then "running" elif all(.conclusion=="success" or .conclusion=="neutral") then "success" else "failure" end' 2>/dev/null || echo unknown)"
             [ "$state" = "$last" ] || echo "$(date -u +%H:%M:%S) Xcode Cloud: $state"; last="$state"
+            if stored && { [ "$WAIT_FOR_APPLE" != true ] || [ "$state" = success ]; }; then break; fi
             case "$state" in
-              success) break ;;
+              success) sleep 20; stored && break; echo "::error::Xcode Cloud finished but $name is not in the build storage."; exit 1 ;;
               failure) echo "::error::Xcode Cloud did not finish this build: either the build failed or Apple refused the app (for example a version number that is already live). The reason is in App Store Connect, Xcode Cloud tab of the app."; exit 1 ;;
+              running) [ $((SECONDS - started)) -lt 3000 ] || [ -n "$sha" ] || { echo "::error::Xcode Cloud has been building for 50 minutes without an app; usually it needs under 10. Look at the build in App Store Connect, then retry."; exit 1; } ;;
               none) [ $((SECONDS - started)) -lt 1200 ] || { echo "::error::Xcode Cloud did not start within 20 minutes. Check the workflow and the monthly hours in App Store Connect."; exit 1; } ;;
             esac
           done
+          size="$(rclone lsf --format s "builds:$app/ios/$name" 2>/dev/null || true)"
+          [ -n "$size" ] || { echo "::error::the checksum of $name is stored but the app is not."; exit 1; }
+          echo "$(date -u +%H:%M:%S) stored $name, $size bytes, sha256 $sha, $(((SECONDS - started) / 60)) min after the hand-over"
 
-      - name: Check that the build reached private storage
-        timeout-minutes: 10
-        if: steps.choose.outputs.handled == 'true'
-        env:
-          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_BUILDS || secrets.RCLONE_CONFIG_ONEDRIVE }}
-        run: |
-          set -euo pipefail
-          # Pinned and with time limits: an apt-get here once hung for minutes after the app was already stored.
-          curl -fsSL --retry 3 --max-time 120 -o "$RUNNER_TEMP/rclone.zip" https://downloads.rclone.org/v1.75.2/rclone-v1.75.2-linux-amd64.zip
-          echo "349ac8fba6ff65d6247043f1750cdcb518ec5d500ef91463a10d37c0ccdf3702  $RUNNER_TEMP/rclone.zip" | sha256sum -c - >/dev/null
-          unzip -q -j -o "$RUNNER_TEMP/rclone.zip" '*/rclone' -d "$RUNNER_TEMP/bin"
-          rclone() { timeout 120 "$RUNNER_TEMP/bin/rclone" --contimeout 20s --timeout 60s "$@"; }
-          conf="$RUNNER_TEMP/rclone.conf"; (umask 077; printf '%s' "$RCLONE_CONF" > "$conf")
-          app="${GITHUB_REPOSITORY##*/}"; app="${app%-deploy}"
-          for n in 1 2 3 4 5 6; do
-            sha="$(rclone --config "$conf" cat "builds:${app}/ios/${ARTIFACT_NAME}.sha256" 2>/dev/null | cut -d' ' -f1 || true)"
-            [ -n "$sha" ] && break; sleep 10
-          done
-          size="$(rclone --config "$conf" lsf --format s "builds:${app}/ios/${ARTIFACT_NAME}" 2>/dev/null || true)"
-          rm -f "$conf"
-          [ -n "$sha" ] && [ -n "$size" ] || { echo "::error::Xcode Cloud finished but $ARTIFACT_NAME is not in the build storage."; exit 1; }
-          echo "stored $ARTIFACT_NAME, $size bytes, sha256 $sha"
 
   build:
     needs: xcode-cloud
