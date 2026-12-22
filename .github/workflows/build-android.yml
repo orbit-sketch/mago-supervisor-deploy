@@ -150,6 +150,45 @@ jobs:
           key: gradle-downloads-${{ runner.os }}-${{ hashFiles(format('{0}/package-lock.json', env.SRC)) }}
           restore-keys: gradle-downloads-${{ runner.os }}-
 
+      - name: Fetch the compiled code of earlier builds (encrypted)
+        # This repo is public and pull requests can read its caches, so compiled
+        # code is only ever stored encrypted. The key is the BUILD_CACHE_KEY
+        # secret, which pull requests from forks never get.
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/compiled.age
+          key: compiled-code-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: compiled-code-${{ runner.os }}-
+
+      - name: Unlock the compiled code
+        # A cache problem must never stop a release: it only means a full compile.
+        continue-on-error: true
+        env:
+          BUILD_CACHE_KEY: ${{ secrets.BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/compiled.age"
+          if [ -z "${BUILD_CACHE_KEY:-}" ]; then
+            echo "::warning::BUILD_CACHE_KEY is not set, so everything is compiled from scratch"
+            rm -f "$file"; exit 0
+          fi
+          curl -fsSL --retry 3 --max-time 120 -o "$RUNNER_TEMP/ccache.tgz" https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-linux-x86_64-glibc.tar.gz
+          echo "239cfd2344a3de92629c7a517fea55f6d81f72bfcfae16075e6415628a57202a  $RUNNER_TEMP/ccache.tgz" | sha256sum -c - >/dev/null
+          mkdir -p "$RUNNER_TEMP/ccache"; tar -xzf "$RUNNER_TEMP/ccache.tgz" -C "$RUNNER_TEMP/ccache" --strip-components=1
+          sudo install -m 755 "$(find "$RUNNER_TEMP/ccache" -type f -name ccache | head -1)" /usr/local/bin/ccache
+          mkdir -p "$HOME/.gradle"; echo "org.gradle.caching=true" >> "$HOME/.gradle/gradle.properties"
+          # These two make CMake compile through ccache; no app file changes.
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"; } >> "$GITHUB_ENV"
+          [ -s "$file" ] || { echo "no earlier compiled code"; exit 0; }
+          key="$RUNNER_TEMP/build-cache.key"; (umask 077; printf '%s\n' "$BUILD_CACHE_KEY" > "$key")
+          if "$RUNNER_TEMP/silent-bin/age" -d -i "$key" "$file" | tar --zstd -x -C "$HOME"; then
+            echo "unlocked $(stat -c%s "$file") bytes"
+          else
+            echo "::warning::the stored compiled code could not be opened, so everything is compiled from scratch"
+            rm -rf "$HOME/.cache/ccache" "$HOME/.gradle/caches/build-cache-1"
+          fi
+          rm -f "$key" "$file"
+
       - name: Install dependencies
         working-directory: ${{ env.SRC }}
         run: npm ci --no-audit --no-fund
@@ -202,6 +241,14 @@ jobs:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
           # The source is a detached checkout; stop EAS resolving a VCS root.
           EAS_NO_VCS: "1"
+          # A fixed folder: the default is a new random one for every build, and
+          # code compiled in another folder cannot be reused.
+          EAS_LOCAL_BUILD_WORKINGDIR: /tmp/app-build
+          CCACHE_DIR: /home/runner/.cache/ccache
+          CCACHE_MAXSIZE: 1G
+          # The NDK is installed again for every build: compare its version, not its file date.
+          CCACHE_COMPILERCHECK: "%compiler% --version"
+          CCACHE_SLOPPINESS: pch_defines,time_macros
           # Native code for real phones only. The default also compiles x86 and
           # x86_64, which are for emulators. Set here and not in the app config:
           # that would change the app's update fingerprint. armeabi-v7a stays,
@@ -231,6 +278,31 @@ jobs:
             --message "$EAS_BUILD_MESSAGE" \
             --output "$RUNNER_TEMP/app.$FORMAT"
           ls -lh "$RUNNER_TEMP/app.$FORMAT"
+
+      - name: Lock the compiled code
+        continue-on-error: true
+        env:
+          BUILD_CACHE_KEY: ${{ secrets.BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${BUILD_CACHE_KEY:-}" ] || exit 0
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          ccache -s || true
+          mkdir -p "$CCACHE_DIR" "$HOME/.gradle/caches/build-cache-1"
+          find "$HOME/.gradle/caches/build-cache-1" -type f -mtime +7 -delete
+          key="$RUNNER_TEMP/build-cache.key"; (umask 077; printf '%s\n' "$BUILD_CACHE_KEY" > "$key")
+          tar --zstd -c -C "$HOME" .cache/ccache .gradle/caches/build-cache-1 \
+            | "$RUNNER_TEMP/silent-bin/age" -e -i "$key" -o "$RUNNER_TEMP/compiled.age" || rm -f "$RUNNER_TEMP/compiled.age"
+          rm -f "$key"
+          [ -s "$RUNNER_TEMP/compiled.age" ] || { echo "::warning::the compiled code was not kept"; exit 1; }
+          [ "$(head -c 21 "$RUNNER_TEMP/compiled.age")" = "age-encryption.org/v1" ] || { rm -f "$RUNNER_TEMP/compiled.age"; echo "::error::the compiled code was not encrypted"; exit 1; }
+
+      - name: Keep the compiled code for the next build (encrypted)
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/compiled.age
+          key: compiled-code-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Verify the artifact carries the expected signing key
         # EAS mints a brand-new keystore, without failing, when it is asked for
