@@ -65,7 +65,11 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       handled: ${{ steps.choose.outputs.handled }}
+      artifact: ${{ steps.build.outputs.artifact }}
     timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: write
       checks: read
@@ -84,12 +88,14 @@ jobs:
         id: choose
         env:
           BUILDER: ${{ vars.IOS_BUILDER }}
+          UPLOAD: ${{ toJSON(inputs.upload) }}
         run: |
           set -euo pipefail
           expo="$(jq -r '.dependencies.expo // "0"' "$SRC/package.json" | grep -oE '[0-9]+' | head -1)"
           ready=false
-          if [ "${expo:-0}" -ge 58 ] || grep -qE 'withIosSceneLifecycle|enableSceneSupport' "$SRC/app.json"; then ready=true; fi
+          if [ "${expo:-0}" -ge 58 ] || grep -qE 'withIosSceneLifecycle|enableSceneSupport' "$SRC"/app.json "$SRC"/app.config.* 2>/dev/null; then ready=true; fi
           handled=false; [ "$BUILDER" = xcode-cloud ] && [ "$ready" = true ] && handled=true
+          [ "$UPLOAD" != false ] || handled=false  # Xcode Cloud always sends the app to Apple
           echo "builder=${BUILDER:-github} ready for iOS 27=$ready -> Xcode Cloud: $handled"
           echo "handled=$handled" >> "$GITHUB_OUTPUT"
           if [ "$BUILDER" = xcode-cloud ] && [ "$ready" = false ]; then
@@ -104,9 +110,10 @@ jobs:
           path: cloud
 
       - name: Build with Xcode Cloud
+        id: build
         if: steps.choose.outputs.handled == 'true'
         env:
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ inputs.profile || 'release' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -116,6 +123,7 @@ jobs:
           app="${GITHUB_REPOSITORY##*/}"; app="${app%-deploy}"
           name="${app}-ios-${stamp}-run${GITHUB_RUN_NUMBER}.ipa"
           echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+          echo "artifact=$name" >> "$GITHUB_OUTPUT"
           cd cloud
           printf '%s\n' "SOURCE_REF=$revision" "PROFILE=$PROFILE" "APP_RELEASE_STAMP=$stamp" "ARTIFACT_NAME=$name" > job.env
           git config user.name Orbit
@@ -141,7 +149,7 @@ jobs:
       - name: Check that the build reached private storage
         if: steps.choose.outputs.handled == 'true'
         env:
-          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_ONEDRIVE }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_BUILDS || secrets.RCLONE_CONFIG_ONEDRIVE }}
         run: |
           set -euo pipefail
           sudo apt-get install -y -qq rclone >/dev/null
