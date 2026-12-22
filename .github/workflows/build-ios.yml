@@ -67,7 +67,10 @@ jobs:
     # that, and the failure surfaces only as the opaque "Could not resolve
     # package dependencies" during the ExpoModulesJSI archive script.
     # Keep TestFlight off the congested ARM pool with the same Xcode generation.
-    runs-on: macos-26-intel  # orbit-sketch gets no Apple-silicon hosted runners
+    # IOS_RUNNER is a repository variable. The default stops at Xcode 26.6; "xcode-27" is GitHub's Xcode 27
+    # image, which runs only on Apple-chip machines. Apple refuses apps built with an iOS SDK older than 27 from
+    # April 2027 (ITMS-90725).
+    runs-on: ${{ vars.IOS_RUNNER || 'macos-26-intel' }}
     timeout-minutes: 120
     steps:
       - name: Check out the build harness (this repo)
@@ -108,7 +111,11 @@ jobs:
         run: |
           set -euo pipefail
           ls -d /Applications/Xcode*.app
-          newest=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)
+          # The image also carries betas and release candidates, some behind a plain name such as
+          # Xcode_27.3.app, so look at where each name really points.
+          newest=$(for x in /Applications/Xcode_*.app; do
+            case "$(realpath "$x" | tr '[:upper:]' '[:lower:]')" in (*beta*|*candidate*|*_rc*) ;; (*) echo "$x";; esac
+          done | sort -V | tail -1)
           newest=${newest:-/Applications/Xcode.app}
           sudo xcode-select -s "$newest"
           echo "selected: $newest"
@@ -231,6 +238,15 @@ jobs:
             exit 1
           fi
           echo "signing identity matches the certificate and profile Apple knows"
+          unzip -o -q "$RUNNER_TEMP/app.ipa" 'Payload/*.app/Info.plist' -d "$work"
+          read -r sdk scenes < <(python3 -c "import glob,plistlib,sys; p=plistlib.load(open(glob.glob(sys.argv[1]+'/Payload/*.app/Info.plist')[0],'rb')); print(p['DTPlatformVersion'], 'UIApplicationSceneManifest' in p)" "$work")
+          echo "iOS SDK $sdk, scene life cycle: $scenes"
+          if [ "${sdk%%.*}" -ge 27 ] && [ "$scenes" != True ]; then
+            echo "::error::Built with the iOS $sdk SDK but without the scene life cycle: iOS would close this app as soon as it is opened. Expo SDK 54-56 needs the withIosSceneLifecycle plugin, 57 needs ios.enableSceneSupport, 58+ has it."
+            exit 1
+          elif [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::warning::Built with the iOS $sdk SDK. Apple refuses anything below iOS 27 from April 2027 (ITMS-90725); set the IOS_RUNNER variable to a machine with Xcode 27."
+          fi
 
       - name: Upload to private artifact storage
         if: inputs.storage != 'ssh'
