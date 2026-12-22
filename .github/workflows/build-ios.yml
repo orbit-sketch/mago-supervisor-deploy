@@ -133,7 +133,7 @@ jobs:
             [ "$state" = "$last" ] || echo "$(date -u +%H:%M:%S) Xcode Cloud: $state"; last="$state"
             case "$state" in
               success) break ;;
-              failure) echo "::error::Xcode Cloud could not build this app. The log is in App Store Connect, Xcode Cloud tab of the app."; exit 1 ;;
+              failure) echo "::error::Xcode Cloud did not finish this build: either the build failed or Apple refused the app (for example a version number that is already live). The reason is in App Store Connect, Xcode Cloud tab of the app."; exit 1 ;;
               none) [ $((SECONDS - started)) -lt 1200 ] || { echo "::error::Xcode Cloud did not start within 20 minutes. Check the workflow and the monthly hours in App Store Connect."; exit 1; } ;;
             esac
           done
