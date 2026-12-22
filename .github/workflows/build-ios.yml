@@ -57,12 +57,14 @@ env:
   SRC: src
 
 jobs:
-  # Builds on Apple's Xcode Cloud when the repository variable IOS_BUILDER is "xcode-cloud". This job only
-  # hands the job over and waits: it commits job.env to the xcode-cloud branch, which starts the workflow in
+  # Builds on Apple's Xcode Cloud (Xcode 27) when the repository variable IOS_BUILDER is "xcode-cloud". This job
+  # only hands the job over and waits: it commits job.env to the xcode-cloud branch, which starts the workflow in
   # App Store Connect. Xcode Cloud builds, signs and puts the app in the build storage under this run's number.
+  # A commit without the iOS 27 start-up fix would close as soon as it is opened, so it goes to the job below.
   xcode-cloud:
-    if: vars.IOS_BUILDER == 'xcode-cloud'
     runs-on: ubuntu-latest
+    outputs:
+      handled: ${{ steps.choose.outputs.handled }}
     timeout-minutes: 150
     permissions:
       contents: write
@@ -78,13 +80,31 @@ jobs:
           path: ${{ env.SRC }}
           persist-credentials: false
 
+      - name: Choose where to build
+        id: choose
+        env:
+          BUILDER: ${{ vars.IOS_BUILDER }}
+        run: |
+          set -euo pipefail
+          expo="$(jq -r '.dependencies.expo // "0"' "$SRC/package.json" | grep -oE '[0-9]+' | head -1)"
+          ready=false
+          if [ "${expo:-0}" -ge 58 ] || grep -qE 'withIosSceneLifecycle|enableSceneSupport' "$SRC/app.json"; then ready=true; fi
+          handled=false; [ "$BUILDER" = xcode-cloud ] && [ "$ready" = true ] && handled=true
+          echo "builder=${BUILDER:-github} ready for iOS 27=$ready -> Xcode Cloud: $handled"
+          echo "handled=$handled" >> "$GITHUB_OUTPUT"
+          if [ "$BUILDER" = xcode-cloud ] && [ "$ready" = false ]; then
+            echo "::warning::This commit has no iOS 27 start-up fix (withIosSceneLifecycle), so it is built on a GitHub Mac with Xcode 26."
+          fi
+
       - name: Check out the Xcode Cloud branch
+        if: steps.choose.outputs.handled == 'true'
         uses: actions/checkout@v4
         with:
           ref: xcode-cloud
           path: cloud
 
       - name: Build with Xcode Cloud
+        if: steps.choose.outputs.handled == 'true'
         env:
           PROFILE: ${{ inputs.profile }}
           GH_TOKEN: ${{ github.token }}
@@ -119,6 +139,7 @@ jobs:
           done
 
       - name: Check that the build reached private storage
+        if: steps.choose.outputs.handled == 'true'
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_ONEDRIVE }}
         run: |
@@ -136,7 +157,8 @@ jobs:
           echo "stored $ARTIFACT_NAME, $size bytes, sha256 $sha"
 
   build:
-    if: vars.IOS_BUILDER != 'xcode-cloud'
+    needs: xcode-cloud
+    if: needs.xcode-cloud.outputs.handled != 'true'
     # Standard macOS runners are free for PUBLIC repositories — this is the
     # whole reason the harness lives in a separate public repo.
     #
