@@ -57,7 +57,86 @@ env:
   SRC: src
 
 jobs:
+  # Builds on Apple's Xcode Cloud when the repository variable IOS_BUILDER is "xcode-cloud". This job only
+  # hands the job over and waits: it commits job.env to the xcode-cloud branch, which starts the workflow in
+  # App Store Connect. Xcode Cloud builds, signs and puts the app in the build storage under this run's number.
+  xcode-cloud:
+    if: vars.IOS_BUILDER == 'xcode-cloud'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Check out app source (private, read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_REPO_SSH_KEY }}
+          path: ${{ env.SRC }}
+          persist-credentials: false
+
+      - name: Check out the Xcode Cloud branch
+        uses: actions/checkout@v4
+        with:
+          ref: xcode-cloud
+          path: cloud
+
+      - name: Build with Xcode Cloud
+        env:
+          PROFILE: ${{ inputs.profile }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$PROFILE" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::bad profile name"; exit 1; }
+          revision="$(git -C "$SRC" rev-parse HEAD)"; rm -rf "$SRC"
+          stamp="$(TZ=Asia/Kolkata date '+%Y%m%d-%H%M-IST')"
+          app="${GITHUB_REPOSITORY##*/}"; app="${app%-deploy}"
+          name="${app}-ios-${stamp}-run${GITHUB_RUN_NUMBER}.ipa"
+          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+          cd cloud
+          printf '%s\n' "SOURCE_REF=$revision" "PROFILE=$PROFILE" "APP_RELEASE_STAMP=$stamp" "ARTIFACT_NAME=$name" > job.env
+          git config user.name Orbit
+          git config user.email 371393896+orbit-sketch@users.noreply.github.com
+          git commit -qam "Build $PROFILE ${revision:0:9} (run $GITHUB_RUN_NUMBER)"
+          git push -q origin HEAD:xcode-cloud
+          commit="$(git rev-parse HEAD)"
+          echo "job $commit handed to Xcode Cloud"
+
+          api="repos/$GITHUB_REPOSITORY/commits/$commit"
+          started=$SECONDS; last=""
+          while :; do
+            sleep 30
+            state="$(gh api "$api/check-runs" --jq '[.check_runs[]|select(.app.slug=="xcode-cloud")]|if length==0 then "none" elif any(.status!="completed") then "running" elif all(.conclusion=="success" or .conclusion=="neutral") then "success" else "failure" end' 2>/dev/null || echo unknown)"
+            [ "$state" = "$last" ] || echo "$(date -u +%H:%M:%S) Xcode Cloud: $state"; last="$state"
+            case "$state" in
+              success) break ;;
+              failure) echo "::error::Xcode Cloud could not build this app. The log is in App Store Connect, Xcode Cloud tab of the app."; exit 1 ;;
+              none) [ $((SECONDS - started)) -lt 1200 ] || { echo "::error::Xcode Cloud did not start within 20 minutes. Check the workflow and the monthly hours in App Store Connect."; exit 1; } ;;
+            esac
+          done
+
+      - name: Check that the build reached private storage
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_ONEDRIVE }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq rclone >/dev/null
+          conf="$RUNNER_TEMP/rclone.conf"; (umask 077; printf '%s' "$RCLONE_CONF" > "$conf")
+          app="${GITHUB_REPOSITORY##*/}"; app="${app%-deploy}"
+          for n in 1 2 3 4 5 6; do
+            sha="$(rclone --config "$conf" cat "builds:${app}/ios/${ARTIFACT_NAME}.sha256" 2>/dev/null | cut -d' ' -f1 || true)"
+            [ -n "$sha" ] && break; sleep 10
+          done
+          size="$(rclone --config "$conf" lsf --format s "builds:${app}/ios/${ARTIFACT_NAME}" 2>/dev/null || true)"
+          rm -f "$conf"
+          [ -n "$sha" ] && [ -n "$size" ] || { echo "::error::Xcode Cloud finished but $ARTIFACT_NAME is not in the build storage."; exit 1; }
+          echo "stored $ARTIFACT_NAME, $size bytes, sha256 $sha"
+
   build:
+    if: vars.IOS_BUILDER != 'xcode-cloud'
     # Standard macOS runners are free for PUBLIC repositories — this is the
     # whole reason the harness lives in a separate public repo.
     #
