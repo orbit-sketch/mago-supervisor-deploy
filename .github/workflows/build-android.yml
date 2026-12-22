@@ -33,6 +33,11 @@ on:
       ref:
         description: "Source branch/tag/SHA to build"
         default: main
+      storage:
+        description: "Artifact destination (use ssh when OneDrive is full)"
+        type: choice
+        default: onedrive
+        options: [onedrive, ssh]
       correlation:
         # Stamped into run-name so the client that dispatched this build can
         # find it again. workflow_dispatch returns 204 with no body, so without
@@ -40,22 +45,61 @@ on:
         # races whenever two builds start together.
         description: "Correlation id (set by tools/buildkit; leave blank when dispatching by hand)"
         default: ""
+      fill_cache:
+        description: "Only fill the build cache: nothing is stored and no version number is used"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-${{ github.ref }}
+  group: android-${{ github.ref }}${{ inputs.fill_cache && '-fill' || '' }}
   cancel-in-progress: false
 
 env:
   SRC: src
+
+defaults:
+  run:
+    # silent-runs v2: every run step goes through the silent shell
+    shell: silent {0}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
+      - name: Silent logs
+        # silent-runs v2: later run steps keep their output in a private, encrypted log
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/silent-bin"; mkdir -p "$bin" "$RUNNER_TEMP/silent"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) a=linux-amd64; sum=7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50;;
+            macOS-ARM64) a=darwin-arm64; sum=cf79875bd5970dc2dac60c87fa50cee1ff1f9a41b0eb273f65e174aff37c367a;;
+            macOS-X64) a=darwin-amd64; sum=424e1d64438a730626540b2e01e98d132a64214442ca9465b3e82336d12e633e;;
+            *) echo "::error::silent logs: no age build for $RUNNER_OS-$RUNNER_ARCH"; exit 1;;
+          esac
+          curl -fsSL --retry 3 -o "$bin/age.tgz" "https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-$a.tar.gz"
+          echo "$sum  $bin/age.tgz" | shasum -a 256 -c - >/dev/null
+          tar -xzf "$bin/age.tgz" -C "$bin" --strip-components=1 age/age
+          sudo tee /usr/local/bin/silent >/dev/null <<'SILENT'
+          #!/usr/bin/env bash
+          # silent: runs one workflow step with its output kept out of the public log. The output goes
+          # to $RUNNER_TEMP/silent/log, which the job's last step encrypts for the owner. Only masks,
+          # the workflow's own ::error::/::warning:: lines and the exit code reach the public log.
+          dir="$RUNNER_TEMP/silent"; mkdir -p "$dir"; log="$dir/log"; touch "$log"
+          start=$(wc -c <"$log")
+          printf '\n===== %s %s\n' "$(date -u +%FT%TZ)" "${GITHUB_ACTION:-step}" >>"$log"
+          GITHUB_STEP_SUMMARY="$dir/summary.md" bash --noprofile --norc -eo pipefail "$1" >>"$log" 2>&1
+          code=$?
+          tail -c +$((start + 1)) "$log" | awk '/^::add-mask::/ { print; next } /^::(error|warning|notice)[ :]/ { print substr($0, 1, 400) }'
+          echo "exit $code"
+          exit $code
+          SILENT
+          sudo chmod 755 /usr/local/bin/silent
       - name: Check out the build harness (this repo)
         uses: actions/checkout@v4
 
@@ -92,6 +136,62 @@ jobs:
           java-version: 17
 
       - uses: android-actions/setup-android@v3
+        with:
+          # The action's default is "tools platform-tools". Google removed the
+          # legacy "tools" package from the SDK repository, so the default now
+          # fails the step with "Failed to find package 'tools'".
+          packages: platform-tools
+
+      - name: Keep Gradle's downloads between builds
+        # Public libraries and the Gradle distribution only. This repo is public
+        # and its caches can be read by pull requests, so never add build output,
+        # the Gradle build cache or caches/*/transforms here: they hold app code.
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-downloads-${{ runner.os }}-${{ hashFiles(format('{0}/package-lock.json', env.SRC)) }}
+          restore-keys: gradle-downloads-${{ runner.os }}-
+
+      - name: Fetch the compiled code of earlier builds (encrypted)
+        # This repo is public and pull requests can read its caches, so compiled
+        # code is only ever stored encrypted. The key is the BUILD_CACHE_KEY
+        # secret, which pull requests from forks never get.
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/compiled.age
+          key: compiled-code-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: compiled-code-${{ runner.os }}-
+
+      - name: Unlock the compiled code
+        # A cache problem must never stop a release: it only means a full compile.
+        continue-on-error: true
+        env:
+          BUILD_CACHE_KEY: ${{ secrets.BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/compiled.age"
+          if [ -z "${BUILD_CACHE_KEY:-}" ]; then
+            echo "::warning::BUILD_CACHE_KEY is not set, so everything is compiled from scratch"
+            rm -f "$file"; exit 0
+          fi
+          curl -fsSL --retry 3 --max-time 120 -o "$RUNNER_TEMP/ccache.tgz" https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-linux-x86_64-glibc.tar.gz
+          echo "239cfd2344a3de92629c7a517fea55f6d81f72bfcfae16075e6415628a57202a  $RUNNER_TEMP/ccache.tgz" | sha256sum -c - >/dev/null
+          mkdir -p "$RUNNER_TEMP/ccache"; tar -xzf "$RUNNER_TEMP/ccache.tgz" -C "$RUNNER_TEMP/ccache" --strip-components=1
+          sudo install -m 755 "$(find "$RUNNER_TEMP/ccache" -type f -name ccache | head -1)" /usr/local/bin/ccache
+          mkdir -p "$HOME/.gradle"; echo "org.gradle.caching=true" >> "$HOME/.gradle/gradle.properties"
+          # These two make CMake compile through ccache; no app file changes.
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"; } >> "$GITHUB_ENV"
+          [ -s "$file" ] || { echo "no earlier compiled code"; exit 0; }
+          key="$RUNNER_TEMP/build-cache.key"; (umask 077; printf '%s\n' "$BUILD_CACHE_KEY" > "$key")
+          if "$RUNNER_TEMP/silent-bin/age" -d -i "$key" "$file" | tar --zstd -x -C "$HOME"; then
+            echo "unlocked $(stat -c%s "$file") bytes"
+          else
+            echo "::warning::the stored compiled code could not be opened, so everything is compiled from scratch"
+            rm -rf "$HOME/.cache/ccache" "$HOME/.gradle/caches/build-cache-1"
+          fi
+          rm -f "$key" "$file"
 
       - name: Install dependencies
         working-directory: ${{ env.SRC }}
@@ -126,15 +226,20 @@ jobs:
         env:
           PROFILE: ${{ inputs.profile }}
           FORMAT: ${{ inputs.format }}
+          FILL_CACHE: ${{ inputs.fill_cache }}
         run: |
           set -euo pipefail
-          # credentialsSource=local keeps signing entirely offline.
+          # credentialsSource=local keeps signing entirely offline. It has to be
+          # set on the ANDROID block as well as the profile: the platform-nested
+          # value wins, so an app whose eas.json says android.credentialsSource
+          # = "remote" ignored the profile-level patch, went to EAS for a key,
+          # found none for its package, and had one minted mid-build.
           # buildType must match the requested artifact or --output is ignored.
           jq --arg p "$PROFILE" --arg f "$FORMAT" '
             .build[$p].credentialsSource = "local"
-            | .build[$p].android = ((.build[$p].android // {}) + {buildType: (if $f == "apk" then "apk" else "app-bundle" end)})
+            | .build[$p].android = ((.build[$p].android // {}) + {buildType: (if $f == "apk" then "apk" else "app-bundle" end), credentialsSource: "local"})
+            | if env.FILL_CACHE == "true" then .build[$p].autoIncrement = false | .build[$p].android.autoIncrement = false else . end
           ' eas.json > eas.json.tmp && mv eas.json.tmp eas.json
-          jq ".build[\"$PROFILE\"]" eas.json
 
       - name: Build with EAS (local — consumes no EAS build credits)
         working-directory: ${{ env.SRC }}
@@ -142,12 +247,33 @@ jobs:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
           # The source is a detached checkout; stop EAS resolving a VCS root.
           EAS_NO_VCS: "1"
+          # A fixed folder: the default is a new random one for every build, and
+          # code compiled in another folder cannot be reused.
+          EAS_LOCAL_BUILD_WORKINGDIR: /tmp/app-build
+          CCACHE_DIR: /home/runner/.cache/ccache
+          CCACHE_MAXSIZE: 1G
+          # The NDK is installed again for every build: compare its version, not its file date.
+          CCACHE_COMPILERCHECK: "%compiler% --version"
+          CCACHE_SLOPPINESS: pch_defines,time_macros
+          # Native code for real phones only. The default also compiles x86 and
+          # x86_64, which are for emulators. Set here and not in the app config:
+          # that would change the app's update fingerprint. armeabi-v7a stays,
+          # older 32-bit phones need it.
+          ORG_GRADLE_PROJECT_reactNativeArchitectures: arm64-v8a,armeabi-v7a
           PROFILE: ${{ inputs.profile }}
           FORMAT: ${{ inputs.format }}
           APP_RELEASE_STAMP: ${{ env.APP_RELEASE_STAMP }}
           EXPO_PUBLIC_RELEASE_STAMP: ${{ env.EXPO_PUBLIC_RELEASE_STAMP }}
           APP_RELEASE_SOURCE_REVISION: ${{ env.APP_RELEASE_SOURCE_REVISION }}
           EAS_BUILD_MESSAGE: ${{ env.EAS_BUILD_MESSAGE }}
+          # The prebuild template caps the Gradle daemon at -Xmx2048m and
+          # MaxMetaspaceSize=512m. With expo-updates in the native build, the
+          # release lint tasks exhaust that Metaspace and the daemon sits in
+          # full GCs until the job times out. A -D on the client replaces the
+          # generated jvmargs (dropping the Metaspace cap) without touching the
+          # app source, so the app's update fingerprint is unchanged. Keep the
+          # value free of spaces: gradlew splits GRADLE_OPTS on whitespace.
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m"
         run: |
           set -euo pipefail
           npx eas-cli@latest build \
@@ -159,7 +285,128 @@ jobs:
             --output "$RUNNER_TEMP/app.$FORMAT"
           ls -lh "$RUNNER_TEMP/app.$FORMAT"
 
-      - name: Upload to OneDrive
+      - name: Lock the compiled code
+        continue-on-error: true
+        env:
+          BUILD_CACHE_KEY: ${{ secrets.BUILD_CACHE_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${BUILD_CACHE_KEY:-}" ] || exit 0
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          ccache -s || true
+          mkdir -p "$CCACHE_DIR" "$HOME/.gradle/caches/build-cache-1"
+          find "$HOME/.gradle/caches/build-cache-1" -type f -mtime +7 -delete
+          key="$RUNNER_TEMP/build-cache.key"; (umask 077; printf '%s\n' "$BUILD_CACHE_KEY" > "$key")
+          tar --zstd -c -C "$HOME" .cache/ccache .gradle/caches/build-cache-1 \
+            | "$RUNNER_TEMP/silent-bin/age" -e -i "$key" -o "$RUNNER_TEMP/compiled.age" || rm -f "$RUNNER_TEMP/compiled.age"
+          rm -f "$key"
+          [ -s "$RUNNER_TEMP/compiled.age" ] || { echo "::warning::the compiled code was not kept"; exit 1; }
+          [ "$(head -c 21 "$RUNNER_TEMP/compiled.age")" = "age-encryption.org/v1" ] || { rm -f "$RUNNER_TEMP/compiled.age"; echo "::error::the compiled code was not encrypted"; exit 1; }
+
+      - name: Keep the compiled code for the next build (encrypted)
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/compiled.age
+          key: compiled-code-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify the artifact carries the expected signing key
+        if: ${{ !inputs.fill_cache }}
+        # EAS mints a brand-new keystore, without failing, when it is asked for
+        # remote credentials for a package that has none. That is how an AAB was
+        # produced for a renamed package signed with a certificate Play had never
+        # seen — nothing upstream noticed until the Play Console rejected it.
+        # Comparing the certificate here costs a second and turns that into a
+        # build failure instead of a failed release.
+        env:
+          EXPECTED: ${{ vars.EXPECTED_SIGNING_SHA1 }}
+          FORMAT: ${{ inputs.format }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EXPECTED:-}" ]; then
+            echo "::error::EXPECTED_SIGNING_SHA1 is not set on this repository. Refusing to publish an artifact whose signing identity nobody has declared."
+            exit 1
+          fi
+          want=$(printf '%s' "$EXPECTED" | tr -d '[:space:]:' | tr 'a-f' 'A-F')
+          if ! [[ "$want" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::EXPECTED_SIGNING_SHA1 is malformed. Refusing to publish."
+            exit 1
+          fi
+
+          # The local credentials source is mandatory. Verify that exact
+          # certificate independently before examining the final artifact: this
+          # avoids depending on apksigner's human-readable, SDK-version-specific
+          # certificate labels when parsing the SHA-1 fingerprint.
+          local_key_sha1=$(keytool -exportcert -rfc \
+            -keystore "$SRC/release.keystore" \
+            -storepass "$KEYSTORE_PASSWORD" \
+            -alias "$KEY_ALIAS" \
+            | openssl x509 -noout -fingerprint -sha1 \
+            | cut -d= -f2- \
+            | tr -d '[:space:]:' \
+            | tr 'a-f' 'A-F')
+          if ! [[ "$local_key_sha1" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::Could not read the local signing certificate SHA-1."
+            exit 1
+          fi
+          if [ "$local_key_sha1" != "$want" ]; then
+            echo "::error::The injected local signing key does not match Play's expected signing key."
+            exit 1
+          fi
+
+          # APKs use Android's v2/v3 signing block, which keytool's JAR verifier
+          # cannot inspect. Validate that block with apksigner; AABs are ZIP/JAR
+          # artifacts, so keytool remains the correct artifact verifier there.
+          if [ "$FORMAT" = "apk" ]; then
+            apksigner_bin="$(command -v apksigner || true)"
+            if [ -z "$apksigner_bin" ]; then
+              apksigner_bin="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n1)"
+            fi
+            if [ -z "$apksigner_bin" ] || [ ! -x "$apksigner_bin" ]; then
+              echo "::error::apksigner is unavailable; cannot verify the APK signing certificate."
+              exit 1
+            fi
+            if ! apk_cert_output=$("$apksigner_bin" verify --verbose --print-certs "$RUNNER_TEMP/app.$FORMAT" 2>&1); then
+              echo "::error::APK signature verification failed."
+              printf '%s\n' "$apk_cert_output" >&2
+              exit 1
+            fi
+            # Keep consuming apksigner's full output: terminating a parser at
+            # the SHA-1 line can make the Java process fail on SIGPIPE. Its
+            # certificate messages are public data embedded in the APK.
+            actual=$(printf '%s\n' "$apk_cert_output" \
+              | awk '
+                  tolower($0) ~ /sha-?1[[:space:]]+digest:/ && value == "" {
+                    lower = tolower($0)
+                    if (match(lower, /digest:[[:space:]]*/)) value = substr($0, RSTART + RLENGTH)
+                  }
+                  END {
+                    gsub(/[^0-9A-Fa-f]/, "", value)
+                    print toupper(value)
+                  }
+                ')
+            if ! [[ "$actual" =~ ^[0-9A-F]{40}$ ]]; then
+              echo "::error::Could not read a SHA-1 signing digest from apksigner output."
+              printf '%s\n' "$apk_cert_output" >&2
+              exit 1
+            fi
+          else
+            actual=$(keytool -printcert -jarfile "$RUNNER_TEMP/app.$FORMAT" \
+                       | awk '/SHA1:/ && value == "" { sub(/^[[:space:]]*SHA1:[[:space:]]*/, ""); value = $0 } END { print value }' \
+                       | tr -d '[:space:]:' | tr 'a-f' 'A-F')
+          fi
+          echo "expected  $want"
+          echo "actual    $actual"
+          if [ "$actual" != "$want" ]; then
+            echo "::error::Signing key mismatch. Play will reject this upload: expected $want, built $actual."
+            exit 1
+          fi
+          echo "signing certificate matches the key Play knows"
+
+      - name: Upload to private artifact storage
+        if: ${{ !inputs.fill_cache && inputs.storage != 'ssh' }}
         # The artifact goes to private cloud storage instead of GitHub Actions
         # artifacts, which on a PUBLIC repo are downloadable by anyone. Nothing
         # is published from this repo, so the binary needs no passphrase.
@@ -201,12 +448,58 @@ jobs:
             echo "| | |"
             echo "|---|---|"
             echo "| file | \`${name}\` |"
-            echo "| OneDrive | \`/onedrive/app-builds/${app}/android/\` |"
+            echo "| Private storage | \`/onedrive/app-builds/${app}/android/\` |"
             echo "| source ref | \`${SRC_SHA}\` |"
             echo "| sha256 | \`$(cut -d" " -f1 "$RUNNER_TEMP/sha256.txt")\` |"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "uploaded ${name}"
 
+      - name: Upload signed artifact to app-storage over SSH
+        if: ${{ !inputs.fill_cache && inputs.storage == 'ssh' }}
+        env:
+          APP_STORAGE_SSH_KEY: ${{ secrets.APP_STORAGE_SSH_KEY }}
+          APP_STORAGE_KNOWN_HOSTS: ${{ secrets.APP_STORAGE_KNOWN_HOSTS }}
+          EXT: ${{ inputs.format }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/app-storage.key"
+          known="$RUNNER_TEMP/app-storage.known_hosts"
+          trap 'rm -f "$key" "$known"' EXIT
+          printf '%s\n' "$APP_STORAGE_SSH_KEY" > "$key"
+          printf '%s\n' "$APP_STORAGE_KNOWN_HOSTS" > "$known"
+          chmod 600 "$key" "$known"
+          stamp="${APP_RELEASE_STAMP%-IST}"
+          version="${stamp/-/.}"
+          name="mago-supervisor_${version}-run${GITHUB_RUN_NUMBER}.${EXT}"
+          sha="$(shasum -a 256 "$RUNNER_TEMP/app.${EXT}" | cut -d ' ' -f1)"
+          revision="$(git -C "$SRC" rev-parse HEAD)"
+          ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" \
+            ubuntu@140.245.239.151 "android $name $sha $revision" < "$RUNNER_TEMP/app.${EXT}"
+          echo "### Uploaded signed android build" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://dl.kohaconsultants.co.in/$name" >> "$GITHUB_STEP_SUMMARY"
+          echo "Source: $revision; SHA256: $sha" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Scrub credentials from the runner
         if: always()
         run: rm -f "$SRC/credentials.json" "$SRC/release.keystore" || true
+      - name: Private log
+        # silent-runs v2: encrypt this job's step output for the owner (read it on inf with silent-log)
+        if: always()
+        shell: bash
+        env:
+          SILENT_LOG_RECIPIENT: ${{ vars.SILENT_LOG_RECIPIENT }}
+        run: |
+          d="$RUNNER_TEMP/silent"; mkdir -p "$d"; touch "$d/log"
+          if [ -f "$d/summary.md" ]; then { printf '\n===== step summaries\n'; cat "$d/summary.md"; } >>"$d/log"; fi
+          [ -x "$RUNNER_TEMP/silent-bin/age" ] && [ -n "$SILENT_LOG_RECIPIENT" ] || { echo "::warning::private log not encrypted (age or SILENT_LOG_RECIPIENT missing); it is discarded"; rm -rf "$d"; exit 0; }
+          tar -C "$d" -czf "$RUNNER_TEMP/silent-log.tgz" .
+          "$RUNNER_TEMP/silent-bin/age" -r "$SILENT_LOG_RECIPIENT" -o "$RUNNER_TEMP/silent-log.tgz.age" "$RUNNER_TEMP/silent-log.tgz"
+          rm -rf "$d" "$RUNNER_TEMP/silent-log.tgz"
+      - name: Upload private log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: silent-log-${{ github.job }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/silent-log.tgz.age
+          if-no-files-found: ignore
+          retention-days: 7
