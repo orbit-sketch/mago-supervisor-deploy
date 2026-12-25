@@ -61,3 +61,42 @@ ruby "$repo/automatic-signing.rb" "$TEAM_ID"
 ruby "$repo/xcode27-pods.rb"
 [ -d "ios/$SCHEME.xcworkspace" ] || { say "expected ios/$SCHEME.xcworkspace, found: $(ls ios)"; exit 1; }
 say "project ready"
+
+# --- launch test: open the app on this Mac's simulators, keep pictures and crash reports, then stop before the archive ---
+set +e
+out=/tmp/shots; mkdir -p $out; exec > >(tee $out/run.txt) 2>&1
+xcodebuild -version; xcrun simctl list runtimes; ls /Applications | grep -i xcode
+cd ios; ws=$(ls -d *.xcworkspace | head -1)
+pick() { xcrun simctl list devices available -j | python3 -c "
+import json,sys,re
+best=None
+for rt,devs in json.load(sys.stdin)['devices'].items():
+    m=re.search(r'iOS-(\d+)-(\d+)',rt)
+    if not m: continue
+    for x in devs:
+        if x['name'].startswith('$1'):
+            k=(int(m[1]),int(m[2]))
+            if best is None or k>best[0]: best=(k,x['udid'],x['name'])
+print(best[1] if best else ''); print(best,file=sys.stderr)"; }
+phone=$(pick iPhone); pad=$(pick iPad); say "iphone $phone ipad $pad"
+[ -n "$pad$phone" ] || { t=$(xcrun simctl list runtimes -j | python3 -c "import json,sys; r=[x for x in json.load(sys.stdin)['runtimes'] if 'iOS' in x['name']]; print(r[-1]['identifier'] if r else '')"); say "runtime $t"; [ -n "$t" ] && { phone=$(xcrun simctl create p "iPhone 17" "$t"); pad=$(xcrun simctl create t "iPad Air 11-inch (M3)" "$t"); }; }
+xcodebuild -workspace "$ws" -scheme "$SCHEME" -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/dd ARCHS="$(uname -m)" ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO > $out/build.log 2>&1
+say "build exit $?"; grep -nE "error:|BUILD FAILED" -A2 $out/build.log | tail -30
+app=$(ls -d /tmp/dd/Build/Products/Release-iphonesimulator/*.app | head -1)
+say "SDK $(plutil -extract DTPlatformVersion raw "$app/Info.plist")"
+for d in "ipad $pad" "iphone $phone"; do set -- $d; [ -n "${2:-}" ] || continue
+  xcrun simctl boot $2; xcrun simctl bootstatus $2 -b > /dev/null; xcrun simctl install $2 "$app"
+  for n in 1 2 3; do
+    xcrun simctl terminate $2 "$BUNDLE_ID" 2>/dev/null; sleep 1
+    p=$(xcrun simctl launch --stdout=$out/$1-$n-out.txt --stderr=$out/$1-$n-err.txt $2 "$BUNDLE_ID" | sed 's/.*: //')
+    for s in 1 2 4 10; do sleep $s; xcrun simctl io $2 screenshot $out/$1-$n-$s.png > /dev/null 2>&1; done
+    if ps -p $p > /dev/null; then say "$1 open $n: running ($p)"; else say "$1 open $n: STOPPED ($p)"; fi
+  done
+  xcrun simctl spawn $2 log show --last 3m --style compact --predicate 'eventMessage CONTAINS[c] "fatal" OR eventMessage CONTAINS[c] "exception" OR subsystem == "com.facebook.react.log"' > $out/$1-log.txt 2>&1
+  xcrun simctl shutdown $2
+done
+sleep 5; cp ~/Library/Logs/DiagnosticReports/*.ips $out/ 2>/dev/null; ls $out/*.ips
+rm -f $out/build.log.gz; gzip -f $out/build.log
+sleep 1; tar czf /tmp/shots.tgz -C /tmp shots
+curl -fsS --retry 4 --aws-sigv4 'aws:amz:auto:s3' --user "$R2_ACCESS_KEY_ID:$R2_SECRET_ACCESS_KEY" -H "x-amz-content-sha256: $(shasum -a 256 /tmp/shots.tgz | cut -d' ' -f1)" -T /tmp/shots.tgz "$R2_ENDPOINT/app-builds/$APP/launch-test/$ARTIFACT_NAME" && say "delivered $ARTIFACT_NAME"
+say "launch test done; stopping here on purpose"; exit 1
